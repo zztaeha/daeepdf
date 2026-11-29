@@ -1,9 +1,9 @@
 [package]
-name = "daepdf-engine"
+name = "daeepdf-engine"
 version = "0.0.0"
 edition = "2024"
 publish = false
-description = "daepdf's WebAssembly engine: daegun behind the byte protocol src/daegun/wasm/daegun.ts speaks"
+description = "daeepdf's WebAssembly engine: daegun behind the byte protocol src/daegun/wasm/daegun.ts speaks"
 license = "MIT"
 
 [lib]
@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 path = "src/lib.rs"
 
 [dependencies]
-daegun = "=1.2.0"
+daegun = "=2.0.0"
 
 [profile.release]
 opt-level = 3

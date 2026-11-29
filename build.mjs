@@ -17,4 +17,4 @@ await build({
 
 // initEngine resolves the module with new URL('./daegun.wasm', import.meta.url),
 // so the binary has to sit beside the emitted entry, not under its source path
-copyFileSync('src/daegun/wasm/daegun.wasm', 'dist/daegun.wasm')
+copyFileSync('src/daegun/daegun.wasm', 'dist/daegun.wasm')

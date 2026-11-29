@@ -1,7 +1,7 @@
-// Color fonts as the PDF painter needs them: COLR paints resolved for an instance (the engine reads
-// v0 layers only), plus the glyph count and axis coordinates that drawing from outlines takes.
+// COLR is read here, since the engine reads only v0 layers: paints resolved for an instance
 
-import type { Affine } from '../types/affine.js'
+import type { Affine } from '../shared/affine.js'
+import { parseVariations } from '../shared/commands.js'
 
 export type Point = [number, number]
 // index 0xFFFF is the text color
@@ -29,10 +29,10 @@ export interface ColorFace {
   numGlyphs: number
   // palette 0, straight sRGB in 0..1
   palette: [number, number, number, number][]
-  // normalized axis coordinates for a weight and optical size (0: the font's default)
-  coords(weight: number, opsz: number): number[]
+  // normalized axis coordinates at a weight with variations over it, as the engine's calls take them
+  coords(weight: number, variations: string): number[]
   // the glyph's paint: COLRv1's where it has one, else its COLR v0 layers as one; null if neither
-  glyph(gid: number, weight: number, opsz: number): ColrGlyph | null
+  glyph(gid: number, weight: number, variations: string): ColrGlyph | null
 }
 
 interface Axis { tag: string; min: number; def: number; max: number; avar: [number, number][] }
@@ -45,6 +45,8 @@ const MAX_NODES = 100_000
 const faces = new Map<string, { weight: number; face: ColorFace }[]>()
 // fonts drawing in color from bitmaps (sbix, CBDT), by name:style
 const bitmapFonts = new Set<string>()
+// one copy of a font's COLR however many families name it, by its bytes and collection index
+const colrs = new WeakMap<Uint8Array, Map<number, ColorFace>>()
 
 // Keyed as the engine keys a face: italic from OS/2 fsSelection bit 0 or head macStyle bit 1
 // (oblique and italicAngle play no part), weight from usWeightClass.
@@ -66,12 +68,22 @@ export function noteColorFont(name: string, bytes: Uint8Array, ttcIndex = 0): vo
     const list = (faces.get(key) ?? []).filter(f => f.weight !== weight)
     const colr = tables.get('COLR'), cpal = tables.get('CPAL'), maxp = tables.get('maxp')
     if (head && colr && cpal && maxp) {
-      list.push({ weight, face: new Colr(copy(colr), head.getUint16(18), maxp.getUint16(4), readPalette(cpal),
-        readAxes(tables.get('fvar'), tables.get('avar'))) })
+      const known = colrs.get(bytes) ?? new Map<number, ColorFace>()
+      const face = known.get(ttcIndex) ?? new Colr(copy(colr), head.getUint16(18), maxp.getUint16(4), readPalette(cpal),
+        readAxes(tables.get('fvar'), tables.get('avar')))
+      colrs.set(bytes, known.set(ttcIndex, face))
+      list.push({ weight, face })
     }
     if (list.length) faces.set(key, list); else faces.delete(key)
   } catch {
     // a font the engine took but this can't read keeps its plain outlines
+  }
+}
+
+export function forgetColorFont(name: string): void {
+  for (const style of ['normal', 'italic']) {
+    faces.delete(`${name.toLowerCase()}:${style}`)
+    bitmapFonts.delete(`${name.toLowerCase()}:${style}`)
   }
 }
 
@@ -118,9 +130,10 @@ function readAxes(fvar: DataView | undefined, avar: DataView | undefined): Axis[
   return axes
 }
 
-function normalize(axes: Axis[], weight: number, opsz: number): number[] {
+function normalize(axes: Axis[], weight: number, variations: string): number[] {
+  const asked = parseVariations(variations)
   return axes.map(a => {
-    const user = a.tag === 'wght' ? weight : a.tag === 'opsz' && opsz > 0 ? opsz : a.def
+    const user = asked.get(a.tag) ?? (a.tag === 'wght' ? weight : a.def)
     const v = Math.min(a.max, Math.max(a.min, user))
     let n = v < a.def ? (v - a.def) / (a.def - a.min || 1) : v > a.def ? (v - a.def) / (a.max - a.def || 1) : 0
     const map = a.avar
@@ -156,12 +169,12 @@ class Colr implements ColorFace {
     }
   }
 
-  coords(weight: number, opsz: number): number[] { return normalize(this.axes, weight, opsz) }
+  coords(weight: number, variations: string): number[] { return normalize(this.axes, weight, variations) }
 
-  glyph(gid: number, weight: number, opsz: number): ColrGlyph | null {
+  glyph(gid: number, weight: number, variations: string): ColrGlyph | null {
     const at = this.base.get(gid)
     if (at === undefined) return this.v0.get(gid) ?? null
-    const coords = this.coords(weight, opsz)
+    const coords = this.coords(weight, variations)
     const key = `${gid}|${coords.join(',')}`
     let hit = this.cache.get(key)
     if (hit === undefined) {

@@ -1,32 +1,22 @@
-# daepdf
+# daeepdf
 
-A browser-based HTML-to-PDF engine powered by Rust and WebAssembly. You design your document as HTML and CSS, daepdf captures the exact layout your browser renders, and rebuilds it as a real PDF that matches pixel for pixel – not a screenshot of the page. Text stays selectable, searchable and copyable in subsetted embedded fonts, SVGs become vector paths, and JPEGs are embedded without re-encoding.
+HTML to PDF in the browser. No server, no headless Chrome, no screenshots.
 
-No server. No headless browser. No layout approximation. What the browser shows is what the PDF contains.
-
-Text is only rasterized inside an element that uses CSS `filter` or `mask-image`, and an SVG becomes an image only when it uses a feature with no vector equivalent. See [Filters and masks](https://zztaeha.dev/daepdf/#filters-and-masks) and [SVG and vector graphics](https://zztaeha.dev/daepdf/#svg-and-vector-graphics).
+The browser lays your template out as it lays out any page, and daeepdf reads where every box, line and glyph landed, then writes that as a real PDF. Text stays selectable and searchable in subsetted fonts, SVG becomes vector paths, JPEGs go in without being encoded again, and form fields stay fillable. Shaping and font subsetting run in daegun, a Rust engine compiled to WebAssembly.
 
 **The documentation is at [zztaeha.dev/daepdf](https://zztaeha.dev/daepdf/).**
 
 ## Installation
 
-```
+```sh
 npm i daeepdf
 ```
 
-The package is published as `daeepdf` – the extra `e` is there because `daepdf` was already taken on npm. The project, the repository and the import's default export are all still daepdf.
-
-That's it. The build output is published, so nothing is compiled on your machine and no build tooling is added to your project. No copying source files, no editing `tsconfig.json`, no path aliases.
-
-```ts
-import pdf from 'daeepdf'
-```
-
-Vite, webpack 5+ and the frameworks built on Vite ship the engine file with your build on their own. esbuild needs one file copied: see [Installation](https://zztaeha.dev/daepdf/#installation).
+Nothing to set up: the engine loads itself the first time you make a PDF. Vite, webpack 5 and later, and the frameworks built on Vite ship its file with your build. Under esbuild, copy it yourself, as [Installing](https://zztaeha.dev/daepdf/#installing) shows.
 
 ## Quick start
 
-Here is the minimum working example – a one-page PDF with a heading and a paragraph. Text prints only in a font the template declares with `@font-face`, so point `src` at a TTF or OTF your app serves (see [Fonts](https://zztaeha.dev/daepdf/#fonts)):
+Text prints only in a font your template declares with `@font-face`, so point one at a TTF or OTF file your app serves:
 
 ```ts
 import pdf from 'daeepdf'
@@ -35,7 +25,7 @@ const html = `
   <style>
     @font-face { font-family: 'Inter'; src: url('/fonts/inter-var.ttf'); font-weight: 100 900; }
     .page { font-family: Inter; padding: 40pt; color: #111; }
-    .page * { box-sizing: border-box; margin: 0; padding: 0; }
+    .page * { margin: 0; }
   </style>
   <div class="page">
     <h1>Hello, PDF</h1>
@@ -43,43 +33,39 @@ const html = `
   </div>
 `
 
-await pdf.download(html, 'A4', 'hello.pdf')
+await pdf.download(html, 'hello.pdf')
 ```
 
-Run this in the browser and a file named `hello.pdf` will download immediately.
+Run it in a browser and `hello.pdf` downloads: one A4 page of real text, in Inter cut down to the letters it uses. [`pdf.render()`](https://zztaeha.dev/daepdf/reference/calls/#call-render) hands you the file instead, and [`pdf.preview()`](https://zztaeha.dev/daepdf/reference/calls/#call-preview) shows its pages in your app. Paper size, margins, headers, bookmarks and the rest are [options](https://zztaeha.dev/daepdf/reference/options/) all three take.
 
-## What it does
+## Why daeepdf
 
-- **The CSS you already write.** Flexbox, grid, gradients, 2D transforms, multi-column layouts, counters and more. See [CSS](https://zztaeha.dev/daepdf/#css).
-- **Fonts.** TTF, OTF and TTC, variable fonts included, subset to the characters a document uses. Color emoji print in color and copy as text. See [Fonts](https://zztaeha.dev/daepdf/#fonts).
-- **Images and SVG.** JPEG, PNG, WebP and AVIF, with SVG as real vector paths. See [Images](https://zztaeha.dev/daepdf/#images) and [SVG and vector graphics](https://zztaeha.dev/daepdf/#svg-and-vector-graphics).
-- **Pagination.** Automatic page breaks, `break-before` and `break-after`, widows and orphans, and table headers that repeat. See [Pagination and page breaks](https://zztaeha.dev/daepdf/#pagination-and-page-breaks).
-- **A live preview** from the same template as the export. See [Live preview](https://zztaeha.dev/daepdf/#live-preview).
-- **Metadata, bookmarks, internal links, headers and footers.** See [Document structure and navigation](https://zztaeha.dev/daepdf/#document-structure-and-navigation).
-- **Right-to-left and vertical text.** See [Vertical writing mode and right-to-left text](https://zztaeha.dev/daepdf/#vertical-writing-mode-and-right-to-left-text).
-- **Fillable forms** from `<input>`, `<textarea>` and `<select>`. See [Interactive forms](https://zztaeha.dev/daepdf/#interactive-forms).
-- **Tagged PDF, PDF/A-2a and PDF/UA-1**, checked with veraPDF. See [Accessibility, PDF/A and PDF/UA](https://zztaeha.dev/daepdf/#accessibility-pdfa-and-pdfua).
-- **AES-256 encryption and permissions**, on by default. See [PDF permissions](https://zztaeha.dev/daepdf/#pdf-permissions).
+- **Your CSS, as Chrome prints it.** Flexbox, grid, multi-column, floats and tables land where the browser laid them out, and pages break where Chrome's print breaks them. daeepdf's output is measured against Chrome's own print of the same page.
+- **Real text.** Selectable, searchable and copyable, in the fonts your template declares, with variable fonts, OpenType features, color emoji, right-to-left and vertical text.
+- **Whole documents.** Any paper size and `@page` margins, repeated table headers, headers and footers, bookmarks from your headings, and links within the document.
+- **Fillable forms** from `<input>`, `<textarea>` and `<select>`, or printed flat.
+- **Standards.** PDF 2.0, tagged for screen readers by default, with PDF/A-4 and PDF/UA-2 checked by veraPDF, and AES-256 encryption with permissions when you ask for it.
+- **Careful with templates.** A template is treated as input from a stranger: it's parsed with the browser's own `DOMParser` and stripped of scripts, and every cost it could run up has a limit.
 
-## Limits
+## Good to know
 
-daepdf runs in the browser only: not in Node.js or Bun, and not during server-side rendering. It ships as ES modules, with no CommonJS build. See [Limitations](https://zztaeha.dev/daepdf/#limitations), and [Framework integration](https://zztaeha.dev/daepdf/#framework-integration) for SvelteKit, Next.js and Nuxt.
+- daeepdf runs only in a browser: on a desktop, on a phone or in an Electron or Tauri window. It doesn't run in Node.js, Bun or Deno, or during server-side rendering. See [Where it runs](https://zztaeha.dev/daepdf/#limitations) and [Frameworks](https://zztaeha.dev/daepdf/#frameworks).
+- It ships as ES modules only, with no CommonJS build, and its types are included.
+- Fonts are TTF, OTF or TTC. WOFF and WOFF2 aren't read.
+- A PDF has no operator for a CSS `filter` or `mask-image`, so an element with either is drawn as an image, its text still selectable over it. See [Filters and masks](https://zztaeha.dev/daepdf/#filters-and-masks).
+- Every error is a `PdfError` with a `code` you can switch on. See [Errors and warnings](https://zztaeha.dev/daepdf/#errors-and-warnings).
 
 ## Documentation
 
 | | |
 |---|---|
-| [Getting started](https://zztaeha.dev/daepdf/#installation) | Installation, a quick start, the limits, framework integration, mobile |
-| [Templates](https://zztaeha.dev/daepdf/#templates) | Structure, escaping, CSS, fonts, images, links |
-| [Documents](https://zztaeha.dev/daepdf/#page-sizes-and-orientation) | Page sizes, live preview, navigation, pagination, forms, accessibility, permissions |
-| [Patterns](https://zztaeha.dev/daepdf/#dynamic-filenames) | Filenames, a download utility, complete examples, security |
-| [Reference](https://zztaeha.dev/daepdf/#api-reference) | [API reference](https://zztaeha.dev/daepdf/#api-reference), [TypeScript types](https://zztaeha.dev/daepdf/#typescript-types), [Troubleshooting](https://zztaeha.dev/daepdf/#troubleshooting) |
+| [Overview](https://zztaeha.dev/daepdf/) | What daeepdf is and what it supports |
+| [Getting started](https://zztaeha.dev/daepdf/#installing) | [Installing](https://zztaeha.dev/daepdf/#installing), [Your first PDF](https://zztaeha.dev/daepdf/#first-pdf), [Frameworks](https://zztaeha.dev/daepdf/#frameworks) |
+| [Making documents](https://zztaeha.dev/daepdf/#templates) | [Templates](https://zztaeha.dev/daepdf/#templates), [Pages](https://zztaeha.dev/daepdf/#pages), [Headers, footers and bookmarks](https://zztaeha.dev/daepdf/#navigation), [Fonts](https://zztaeha.dev/daepdf/#fonts), [Images and SVG](https://zztaeha.dev/daepdf/#images), [CSS](https://zztaeha.dev/daepdf/#css), [Writing systems](https://zztaeha.dev/daepdf/#writing-systems), [Forms](https://zztaeha.dev/daepdf/#forms), [Accessibility and standards](https://zztaeha.dev/daepdf/#accessibility), [Security](https://zztaeha.dev/daepdf/#security), [The live preview](https://zztaeha.dev/daepdf/#preview) |
+| [Using it well](https://zztaeha.dev/daepdf/#errors-and-warnings) | [Errors and warnings](https://zztaeha.dev/daepdf/#errors-and-warnings), [Patterns](https://zztaeha.dev/daepdf/#patterns), [Troubleshooting](https://zztaeha.dev/daepdf/#troubleshooting) |
+| [Reference](https://zztaeha.dev/daepdf/reference/calls/) | [Calls](https://zztaeha.dev/daepdf/reference/calls/), [options](https://zztaeha.dev/daepdf/reference/options/), [types](https://zztaeha.dev/daepdf/reference/types/), [warnings](https://zztaeha.dev/daepdf/reference/warnings/), [errors](https://zztaeha.dev/daepdf/reference/errors/), [CSS properties](https://zztaeha.dev/daepdf/reference/css/) and [limits](https://zztaeha.dev/daepdf/reference/limits/), most with an example |
 
-Release notes are on the [releases page](https://github.com/zztaeha/daepdf/releases). To report a vulnerability, see [SECURITY.md](SECURITY.md).
-
-## Used by
-
-- [Beom CV](https://beomcv.com/) – A Free CV Maker
+Release notes are in the [changelog](https://zztaeha.dev/daepdf/changelog/). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 

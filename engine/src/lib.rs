@@ -1,14 +1,18 @@
-// daepdf's engine: daegun behind the byte protocol of `src/daegun/wasm/daegun.ts` (little-endian, a u32
+// daeepdf's engine: daegun behind the byte protocol of `src/daegun/wasm/daegun.ts` (little-endian, a u32
 // length before every variable part, in through `arg_buffer`, out through `out_ptr`), fonts called by handle.
 
-use daegun::{BitmapImage, Font};
+use daegun::color::BitmapImage;
+use daegun::shape::{Direction, Feature, ShapeOptions};
+use daegun::{Font, FontStyle, GlyphId, Location, NameId, Orientation, Tag};
 use std::cell::RefCell;
+
+mod cff;
 
 const OK: u32 = 0;
 const FAILED: u32 = 1;
 const NONE: u32 = 2;
 
-// A buffer past this is dropped after use rather than kept: a font registration can be 200 MB.
+// A buffer past this is dropped after use rather than kept: a font registration can be 64 MB.
 const KEEP_BYTES: usize = 1 << 20;
 
 #[derive(Default)]
@@ -53,10 +57,10 @@ impl<'a> Args<'a> {
         std::str::from_utf8(self.bytes()?).map_err(|_| "daegun: text is not UTF-8".into())
     }
 
-    fn u16s(&mut self) -> Result<Vec<u16>, String> {
+    fn glyphs(&mut self) -> Result<Vec<GlyphId>, String> {
         let n = self.u32()? as usize;
         let raw = self.take(n.checked_mul(2).ok_or("daegun: truncated arguments")?)?;
-        Ok(raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect())
+        Ok(raw.as_chunks::<2>().0.iter().map(|c| GlyphId(u32::from(u16::from_le_bytes(*c)))).collect())
     }
 }
 
@@ -83,7 +87,7 @@ impl Out<'_> {
         self.bytes(v.as_bytes())
     }
 
-    fn u16s(&mut self, v: &[u16]) -> &mut Self {
+    fn u16s(&mut self, v: impl ExactSizeIterator<Item = u16>) -> &mut Self {
         self.u32(v.len() as u32);
         for x in v {
             self.0.extend_from_slice(&x.to_le_bytes());
@@ -91,18 +95,18 @@ impl Out<'_> {
         self
     }
 
-    fn u32s(&mut self, v: &[u32]) -> &mut Self {
+    fn u32s(&mut self, v: impl ExactSizeIterator<Item = u32>) -> &mut Self {
         self.u32(v.len() as u32);
         for x in v {
-            self.u32(*x);
+            self.u32(x);
         }
         self
     }
 
-    fn f64s(&mut self, v: &[f64]) -> &mut Self {
+    fn f64s(&mut self, v: impl ExactSizeIterator<Item = f64>) -> &mut Self {
         self.u32(v.len() as u32);
         for x in v {
-            self.f64(*x);
+            self.f64(x);
         }
         self
     }
@@ -136,19 +140,36 @@ fn font<'a>(fonts: &'a [Option<Font>], args: &mut Args) -> Result<&'a Font, Stri
     fonts.get(handle).and_then(Option::as_ref).ok_or_else(|| "daegun: font handle is not open".into())
 }
 
-// daepdf's weight and optical size as daegun axes; an optical size of 0 means none was asked for.
-fn axes(args: &mut Args) -> Result<Vec<(&'static str, f64)>, String> {
-    let weight = f64::from(args.u32()?);
-    let opsz = args.f64()?;
-    let mut axes = vec![("wght", weight)];
-    if opsz > 0.0 {
-        axes.push(("opsz", opsz));
-    }
-    Ok(axes)
+// daeepdf's weight and optical size as a location in the font; an optical size of 0 means none was asked for.
+// A run's axis values as font-variation-settings lists them ("wght" 700, "opsz" 16): a tag the font lacks is ignored,
+// a value is clamped to its axis, a tag named twice takes its last (Font::location), a pair that doesn't parse goes.
+fn location(font: &Font, args: &mut Args) -> Result<Location, String> {
+    Ok(font.location(&variations(args.string()?)))
+}
+
+fn variations(list: &str) -> Vec<(Tag, f64)> {
+    list.split(',')
+        .filter_map(|pair| {
+            let (tag, value) = pair.trim().split_once(' ')?;
+            let tag = tag.strip_prefix('"').and_then(|t| t.strip_suffix('"')).unwrap_or(tag);
+            let tag: [u8; 4] = tag.as_bytes().try_into().ok()?;
+            let value: f64 = value.trim().parse().ok()?;
+            value.is_finite().then(|| (Tag::new(&tag), value))
+        })
+        .collect()
+}
+
+// daegun answers in font units; the protocol speaks PDF's 1000 units per em.
+fn per_mille(font: &Font) -> f64 {
+    1000.0 / f64::from(font.units_per_em().max(1))
+}
+
+fn gid16(glyph: GlyphId) -> u16 {
+    u16::try_from(glyph.0).unwrap_or(0)
 }
 
 fn weight_class(font: &Font) -> u32 {
-    match font.table("OS/2").and_then(|t| t.get(4..6)) {
+    match font.table(Tag::new(b"OS/2")).and_then(|t| t.get(4..6)) {
         Some(&[hi, lo]) if u16::from_be_bytes([hi, lo]) != 0 => u32::from(u16::from_be_bytes([hi, lo])),
         _ => 400,
     }
@@ -159,10 +180,14 @@ fn png_height(png: &[u8]) -> Option<i64> {
     Some(i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]])))
 }
 
+// Null when there is no room: a failed allocation aborts with the state still borrowed, and every later call traps.
 #[unsafe(no_mangle)]
 pub extern "C" fn arg_buffer(len: usize) -> *mut u8 {
     STATE.with_borrow_mut(|s| {
         s.arg.clear();
+        if s.arg.try_reserve_exact(len).is_err() {
+            return std::ptr::null_mut();
+        }
         s.arg.resize(len, 0);
         s.arg.as_mut_ptr()
     })
@@ -188,26 +213,43 @@ pub extern "C" fn err_len() -> usize {
     STATE.with_borrow(|s| s.err.len())
 }
 
-// bytes, collection index (u32::MAX for a single font) -> handle, style, weight class, wght range
-#[unsafe(no_mangle)]
+// bytes, collection index (u32::MAX for a single font) -> handle, style, weight class, and each axis: tag, min,
+// default, max.
+// An oblique face counts as italic, as the renderer matches faces. Unexported in host tests, where libc owns the name.
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn open() -> u32 {
     run(|args, fonts, out| {
         let bytes = args.bytes()?;
         let index = args.u32()?;
-        let font = if index == u32::MAX { Font::from_bytes(bytes) } else { Font::from_ttc(bytes, index as usize) }
+        let font = if index == u32::MAX { Font::from_bytes(bytes) } else { Font::from_collection(bytes, index as usize) }
             .map_err(|e| e.to_string())?;
-        let range = font.axes().into_iter().find(|a| a.tag == "wght").map(|a| (a.min, a.max));
-        out.u32(fonts.len() as u32).string(font.style()).u32(weight_class(&font));
-        match range {
-            Some((min, max)) => out.u32(1).f64(min).f64(max),
-            None => out.u32(0).f64(0.0).f64(0.0),
+        let axes = font.axes();
+        let style = match font.style(&Location::default()) {
+            FontStyle::Normal => "normal",
+            _ => "italic",
         };
-        fonts.push(Some(font));
+        let weight = weight_class(&font);
+        // a closed font's slot is taken first, so the table stays as long as the most fonts open at once
+        let handle = match fonts.iter().position(Option::is_none) {
+            Some(free) => {
+                fonts[free] = Some(font);
+                free
+            }
+            None => {
+                fonts.push(Some(font));
+                fonts.len() - 1
+            }
+        };
+        out.u32(handle as u32).string(style).u32(weight).u32(u32::try_from(axes.len()).unwrap_or(0));
+        for axis in &axes {
+            out.bytes(&axis.tag.to_bytes()).f64(axis.min).f64(axis.default).f64(axis.max);
+        }
         Ok(true)
     })
 }
 
-#[unsafe(no_mangle)]
+// unexported in host tests, as open
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub extern "C" fn close() -> u32 {
     run(|args, fonts, _| {
         let handle = args.u32()? as usize;
@@ -222,7 +264,7 @@ pub extern "C" fn close() -> u32 {
 pub extern "C" fn has_glyph() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        out.u32(u32::from(font.has_glyph(args.u32()?)));
+        out.u32(u32::from(char::from_u32(args.u32()?).is_some_and(|c| font.has_glyph(c))));
         Ok(true)
     })
 }
@@ -231,21 +273,60 @@ pub extern "C" fn has_glyph() -> u32 {
 pub extern "C" fn glyph_ids() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        let ids: Vec<u16> = font.glyph_ids(args.string()?).into_iter().map(|g| g.unwrap_or(0)).collect();
-        out.u16s(&ids);
+        let ids: Vec<u16> = font.glyph_ids(args.string()?).map(|g| g.map_or(0, gid16)).collect();
+        out.u16s(ids.into_iter());
         Ok(true)
     })
 }
 
+// handle, an OpenType script tag ('' for none) -> the features GSUB and GPOS offer it, space-separated, as Chrome asks
+// before setting caps; a script the font lacks takes the one shaping falls back to
+#[unsafe(no_mangle)]
+pub extern "C" fn feature_tags() -> u32 {
+    run(|args, fonts, out| {
+        let font = font(fonts, args)?;
+        let asked = <[u8; 4]>::try_from(args.string()?.as_bytes()).ok().map(|t| Tag::new(&t));
+        let script = asked.filter(|t| font.script_tags().contains(t));
+        let tags: Vec<String> = font.feature_tags(script, None).into_iter().map(|t| String::from_utf8_lossy(&t.to_bytes()).into_owned()).collect();
+        out.string(&tags.join(" "));
+        Ok(true)
+    })
+}
+
+// The features a run is shaped with, as CSS font-feature-settings lists them ("tnum", "liga" 0), any that doesn't
+// parse left out.
+fn features(list: &str) -> Vec<Feature> {
+    list.split(',').filter_map(|f| f.parse().ok()).collect()
+}
+
+// How shape() and measure_width() shape: down a line where flags has 1, right to left where it has 2, left to right
+// where it has 4 (a bidi override), else the way the text's own characters run, with these features.
+fn shape_options(flags: u32, features: &[Feature]) -> ShapeOptions<'_> {
+    let options = ShapeOptions::DEFAULT.with_features(features);
+    if flags & 1 != 0 { return options.with_direction(Direction::TopToBottom) }
+    if flags & 2 != 0 { return options.with_direction(Direction::RightToLeft) }
+    if flags & 4 != 0 { options.with_direction(Direction::LeftToRight) } else { options }
+}
+
+// Clusters go back as character indices, which daeepdf reads them as; daegun gives byte offsets. Each glyph's offset
+// from its pen goes too, in thousandths of the em, y up, as a mark sits over or under its letter.
 #[unsafe(no_mangle)]
 pub extern "C" fn shape() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
         let text = args.string()?;
-        let axes = axes(args)?;
-        let vertical = args.u32()? != 0;
-        let Some(run) = font.shape(text, &axes, vertical) else { return Ok(false) };
-        out.u16s(&run.glyphs).f64s(&run.advances).u32s(&run.clusters);
+        let at = location(font, args)?;
+        let flags = args.u32()?;
+        let features = features(args.string()?);
+        let run = font.shape(text, &at, &shape_options(flags, &features));
+        let k = per_mille(font);
+        let starts: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+        let char_at = |byte: u32| starts.partition_point(|&s| s <= byte as usize).saturating_sub(1) as u32;
+        out.u16s(run.glyphs.iter().map(|&g| gid16(g)))
+            .f64s(run.advances.iter().map(|a| a * k))
+            .u32s(run.clusters.iter().map(|&c| char_at(c)))
+            .f64s(run.offsets.iter().map(|o| o.x * k))
+            .f64s(run.offsets.iter().map(|o| o.y * k));
         Ok(true)
     })
 }
@@ -254,22 +335,35 @@ pub extern "C" fn shape() -> u32 {
 pub extern "C" fn advance_widths() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        let axes = axes(args)?;
-        out.f64s(&font.advance_widths(&args.u16s()?, &axes));
+        let at = location(font, args)?;
+        let mut widths = Vec::new();
+        font.advances(&args.glyphs()?, &at, Orientation::Horizontal, &mut widths);
+        let k = per_mille(font);
+        out.f64s(widths.iter().map(|w| w * k));
         Ok(true)
     })
 }
 
-// 0 for a font without vertical metrics, which the renderer reads as "use the default advance";
-// daegun's own answer there is a fallback height.
+// vmtx's advance, else daegun's fallback: the height from the descender to the ascender, as a browser steps upright
+// text in a font without vmtx and as the shaper advances it.
 #[unsafe(no_mangle)]
 pub extern "C" fn vertical_advance() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        let axes = axes(args)?;
-        let gid = u16::try_from(args.u32()?).map_err(|_| "daegun: glyph id out of range")?;
-        let stated = font.has_table("vmtx") && font.has_table("vhea");
-        out.f64(if stated { f64::from(font.vertical_advance(gid, &axes)) } else { 0.0 });
+        let at = location(font, args)?;
+        let gid = args.u32()?;
+        out.f64((font.advance(GlyphId(gid), &at, Orientation::Vertical) * per_mille(font)).round());
+        Ok(true)
+    })
+}
+
+// post's underline thickness at a location (MVAR varying it), in thousandths of an em; -1 for a font without post.
+#[unsafe(no_mangle)]
+pub extern "C" fn underline_thickness() -> u32 {
+    run(|args, fonts, out| {
+        let font = font(fonts, args)?;
+        let at = location(font, args)?;
+        out.f64(font.typographic_metrics(&at).underline.map_or(-1.0, |u| u.thickness * per_mille(font)));
         Ok(true)
     })
 }
@@ -279,11 +373,11 @@ pub extern "C" fn vertical_advance() -> u32 {
 pub extern "C" fn colr_layers() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        let gid = u16::try_from(args.u32()?).map_err(|_| "daegun: glyph id out of range")?;
-        let Some(layers) = font.colr_layers(gid) else { return Ok(false) };
+        let Some(layers) = font.colr_layers(GlyphId(args.u32()?), 0) else { return Ok(false) };
         out.u32(layers.len() as u32);
-        for (layer, r, g, b, a, foreground) in layers {
-            out.u32(u32::from(layer)).u32(u32::from(r)).u32(u32::from(g)).u32(u32::from(b)).u32(u32::from(a)).u32(u32::from(foreground));
+        for layer in layers {
+            let c = layer.color;
+            out.u32(layer.glyph.0).u32(c.r.into()).u32(c.g.into()).u32(c.b.into()).u32(c.a.into()).u32(layer.foreground.into());
         }
         Ok(true)
     })
@@ -295,10 +389,10 @@ pub extern "C" fn colr_layers() -> u32 {
 pub extern "C" fn glyph_bitmap() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        let gid = u16::try_from(args.u32()?).map_err(|_| "daegun: glyph id out of range")?;
+        let gid = GlyphId(args.u32()?);
         let ppem = u16::try_from(args.u32()?).unwrap_or(u16::MAX);
-        let Some(bitmap) = font.glyph_bitmap(gid, ppem) else { return Ok(false) };
-        let BitmapImage::Png(png) = &bitmap.image else { return Ok(false) };
+        let Some(bitmap) = font.bitmap(gid, ppem) else { return Ok(false) };
+        let BitmapImage::Png(png) = bitmap.image else { return Ok(false) };
         let Some(height) = png_height(png) else { return Ok(false) };
         out.u32(u32::from(bitmap.ppem)).f64(f64::from(bitmap.left)).f64((i64::from(bitmap.top) - height) as f64).bytes(png);
         Ok(true)
@@ -310,34 +404,85 @@ pub extern "C" fn measure_width() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
         let text = args.string()?;
-        let axes = axes(args)?;
-        out.f64(font.measure_width(text, &axes, args.f64()?));
+        let at = location(font, args)?;
+        let size = args.f64()?;
+        let features = features(args.string()?);
+        let flags = args.u32()?;
+        out.f64(font.shape(text, &at, &shape_options(flags, &features)).width() * per_mille(font) * size / 1000.0);
         Ok(true)
     })
 }
 
+// What a PDF reads from an embedded font (ISO 32000-1 9.9), plus what OpenType requires of a CFF font; layout,
+// color and bitmap tables are dead weight there (an emoji font's sbix runs past 100 MB)
+const TRUETYPE_TABLES: [&[u8; 4]; 14] =
+    [b"head", b"hhea", b"hmtx", b"maxp", b"loca", b"glyf", b"cvt ", b"fpgm", b"prep", b"gasp", b"OS/2", b"post", b"vhea", b"vmtx"];
+const CFF_TABLES: [&[u8; 4]; 12] = [b"head", b"hhea", b"hmtx", b"maxp", b"CFF ", b"cmap", b"name", b"OS/2", b"post", b"vhea", b"vmtx", b"VORG"];
+
 // The subset at the instance, with the metrics and PostScript name of that instance: read back
-// from the subset itself, so a bold instance reports its own cap height and box.
+// from the subset itself, so a bold instance reports its own cap height and box. For a PDF, only the
+// tables a PDF reads; otherwise all, as a browser draws it.
 #[unsafe(no_mangle)]
 pub extern "C" fn subset() -> u32 {
     run(|args, fonts, out| {
         let font = font(fonts, args)?;
-        let axes = axes(args)?;
-        let subset = font.subset(&args.u16s()?, &axes).map_err(|e| e.to_string())?;
-        let reread = Font::from_bytes(&subset.ttf).ok();
+        let at = location(font, args)?;
+        let glyphs = args.glyphs()?;
+        let for_pdf = args.u32()? != 0;
+        let subset = font.subset(&glyphs, &at).map_err(|e| e.to_string())?;
+        let map_len = glyphs.iter().map(|g| g.0 + 1).max().unwrap_or(0);
+        let reread = Font::from_bytes(&subset.font).ok();
         let metrics = reread.as_ref().unwrap_or(font);
-        let name = reread.as_ref().and_then(|f| f.name_string(6))
-            .or_else(|| font.name_string(6))
-            .or_else(|| font.family_name())
+        let here = Location::default();
+        let name = reread.as_ref().and_then(|f| f.name(NameId::POSTSCRIPT_NAME, &here))
+            .or_else(|| font.name(NameId::POSTSCRIPT_NAME, &here))
+            .or_else(|| font.family_name(&here))
             .unwrap_or_default();
-        let bbox = match metrics.bbox()[..] {
-            [x0, y0, x1, y1] => [x0, y0, x1, y1].map(f64::from),
-            _ => [0.0; 4],
-        };
-        out.bytes(&subset.ttf).u16s(&subset.gid_map).u32(u32::from(subset.ttf.starts_with(b"OTTO")))
-            .f64(f64::from(metrics.ascender())).f64(f64::from(metrics.descender())).f64(f64::from(metrics.cap_height()))
+        let k = per_mille(metrics);
+        let unit = |v: f64| (v * k).round();
+        let bbox = metrics.bounds().map_or([0.0; 4], |b| [b.x_min, b.y_min, b.x_max, b.y_max].map(unit));
+        let keep: &[&[u8; 4]] = if subset.font.starts_with(b"OTTO") { &CFF_TABLES } else { &TRUETYPE_TABLES };
+        let converted = cff::program(font, reread.as_ref(), &subset.font, &name, for_pdf.then_some(keep))?;
+        let program = converted.as_deref().unwrap_or(&subset.font);
+        out.bytes(program)
+            .u16s((0..map_len).map(|g| subset.renumbered(GlyphId(g)).map_or(0, gid16)))
+            .u32(u32::from(program.starts_with(b"OTTO")))
+            .f64(unit(metrics.ascender(&here))).f64(unit(metrics.descender(&here))).f64(unit(metrics.cap_height(&here)))
             .f64(bbox[0]).f64(bbox[1]).f64(bbox[2]).f64(bbox[3])
-            .u32(metrics.flags()).f64(metrics.italic_angle()).string(&name);
+            .u32(metrics.pdf_flags(&here).bits()).f64(metrics.italic_angle(&here)).string(&name);
         Ok(true)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variations_read_tag_value_pairs_leaving_out_what_does_not_parse() {
+        let got = variations("\"wght\" 700, opsz 16,bad, \"wdth\" x, \"slnt\"  -12.5, toolong 1, ital inf, \"ital 1");
+        assert_eq!(got, vec![(Tag::new(b"wght"), 700.0), (Tag::new(b"opsz"), 16.0), (Tag::new(b"slnt"), -12.5)]);
+        assert!(variations("").is_empty());
+    }
+
+    #[test]
+    fn shape_options_shape_down_a_line_with_the_features_css_lists() {
+        let set = features(r#""liga" 0, "tnum", 'ss01' 2, "kern" off, "frac" on"#);
+        let tag = |t: &[u8; 4], v| Feature::new(Tag::new(t), v);
+        assert_eq!(set, [tag(b"liga", 0), tag(b"tnum", 1), tag(b"ss01", 2), tag(b"kern", 0), tag(b"frac", 1)]);
+        assert_eq!(features(""), []);
+        assert_eq!(features(r#""tnum" 2x, "#), []);
+        assert_eq!(shape_options(0, &[]), ShapeOptions::DEFAULT);
+        assert_eq!(shape_options(1, &set), ShapeOptions::DEFAULT.with_features(&set).with_direction(Direction::TopToBottom));
+        assert_eq!(shape_options(2, &set), ShapeOptions::DEFAULT.with_features(&set).with_direction(Direction::RightToLeft));
+        assert_eq!(shape_options(4, &set), ShapeOptions::DEFAULT.with_features(&set).with_direction(Direction::LeftToRight));
+        assert_eq!(shape_options(0, &set), ShapeOptions::DEFAULT.with_features(&set));
+    }
+
+    #[test]
+    fn an_argument_buffer_with_no_room_is_null_and_later_calls_still_answer() {
+        assert!(arg_buffer(usize::MAX).is_null());
+        assert!(!arg_buffer(16).is_null());
+        assert_eq!(out_len(), 0);
+    }
 }

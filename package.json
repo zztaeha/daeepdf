@@ -1,21 +1,43 @@
 {
   "name": "daeepdf",
-  "version": "1.1.1",
-  "description": "Real PDFs from the layout your browser already rendered. No server, no headless Chrome, no screenshots.",
+  "version": "1.2.0",
+  "description": "HTML to PDF in the browser, with real, selectable text.",
   "type": "module",
   "license": "MIT",
-  "author": "zztaeha",
+  "author": {
+    "name": "Taeha (zztaeha)",
+    "url": "https://zztaeha.dev"
+  },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/zztaeha/daepdf.git"
+    "url": "git+https://github.com/zztaeha/daeepdf.git"
   },
-  "homepage": "https://github.com/zztaeha/daepdf#readme",
+  "homepage": "https://zztaeha.dev/daepdf/",
   "bugs": {
-    "url": "https://github.com/zztaeha/daepdf/issues"
+    "url": "https://github.com/zztaeha/daeepdf/issues"
   },
   "keywords": [
+    "pdf",
     "html-to-pdf",
-    "html2pdf"
+    "html2pdf",
+    "dom-to-pdf",
+    "pdf-generator",
+    "pdf-generation",
+    "export-pdf",
+    "browser",
+    "client-side",
+    "client-side-pdf",
+    "vector-pdf",
+    "selectable-text",
+    "svg-to-pdf",
+    "font-subsetting",
+    "pdf-a",
+    "pdf-ua",
+    "tagged-pdf",
+    "accessible-pdf",
+    "wasm",
+    "webassembly",
+    "rust"
   ],
   "sideEffects": false,
   "main": "./dist/index.js",
@@ -42,7 +64,10 @@
   },
   "devDependencies": {
     "esbuild": "^0.28.2",
-    "tsdown": "^0.23.0",
+    "tsdown": "^0.23.7",
     "typescript": "^7.0.2"
+  },
+  "dependencies": {
+    "kokyu": "^0.1.2"
   }
 }
